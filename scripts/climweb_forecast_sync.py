@@ -638,10 +638,22 @@ def sync_once(args: argparse.Namespace) -> int:
     else:
         verify = not args.insecure
         token = args.token or fetch_token(args.base_url, args.username, args.password, verify)
-        for payload in daily_payloads:
-            post_payload(args.base_url, token, payload, verify)
-        for payload in hourly_payloads:
-            post_payload(args.base_url, token, payload, verify)
+        # Post every payload even if some are rejected, so one bad period (e.g. an
+        # unknown weather condition) doesn't block the rest of the forecast.
+        failed: List[str] = []
+        for payload in [*daily_payloads, *hourly_payloads]:
+            try:
+                post_payload(args.base_url, token, payload, verify)
+            except (RuntimeError, requests.RequestException) as exc:
+                log(f"ERROR: {exc}")
+                failed.append(f"{payload['forecast_date']} {payload['effective_time']}")
+
+        if failed:
+            # Leave the state untouched so the next run retries the same files.
+            raise RuntimeError(
+                f"{len(failed)} of {len(daily_payloads) + len(hourly_payloads)} payloads failed: "
+                f"{', '.join(failed)}"
+            )
 
     new_state = {
         "fingerprint": fingerprint,
