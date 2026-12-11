@@ -114,10 +114,50 @@ class SyncStatus:
             log(f"WARNING: could not write status file {self.path}: {exc}")
 
 
-def run_date_of(rows: List[Dict[str, Any]]) -> str | None:
-    """The model run a forecast file comes from: its earliest forecast date."""
+def run_date_of(rows: List[Dict[str, Any]], first_seen: str | None = None) -> str | None:
+    """
+    The model run a forecast file comes from: its earliest forecast date, but never later
+    than the day the file first appeared on the LMS server (a daily file can start tomorrow).
+    """
     dates = [r["date"] for r in rows if r.get("date")]
-    return min(dates) if dates else None
+    if not dates:
+        return None
+    return min(min(dates), first_seen) if first_seen else min(dates)
+
+
+def first_seen_date(status: "SyncStatus", kind: str, file_hash: str | None, today: dt.date) -> str:
+    """The day this exact file was first seen: kept in the status file while its hash is unchanged."""
+    previous = (status.data.get("files") or {}).get(kind) or {}
+    if file_hash and previous.get("hash") == file_hash and previous.get("first_seen"):
+        return previous["first_seen"]
+    return today.isoformat()
+
+
+ALL_HOURS = {f"{h:02d}:00:00" for h in range(24)}
+
+
+def file_problem(rows: List[Dict[str, Any]], hourly: bool) -> str | None:
+    """
+    Why a file is not fit to post, or None. Checked on the towns the portal shows, so that a
+    model output glitch doesn't replace a good forecast already on the portal:
+    - the same town and hour (or day) listed twice with different values;
+    - hourly: a town without all 24 hours of a day.
+    """
+    unit = "hour" if hourly else "day"
+    conflicting = sorted({r["place"] for r in rows if r.get("conflicting")})
+    if conflicting:
+        return (f"the same {unit} is listed twice with different values for "
+                f"{len(conflicting)} town(s), e.g. {conflicting[0]}")
+    if hourly:
+        hours: Dict[Tuple[str, str], set] = {}
+        for r in rows:
+            hours.setdefault((r["place"], r["date"]), set()).add(hhmm_to_hhmmss(r["time"]))
+        short = sorted((place, date, len(h)) for (place, date), h in hours.items() if not ALL_HOURS <= h)
+        if short:
+            place, date, n = short[0]
+            return (f"{len(short)} town(s) don't have all 24 hours, "
+                    f"e.g. {place} has {n} hours on {date}")
+    return None
 
 
 def _is_iso_date(value: str) -> bool:
@@ -147,13 +187,13 @@ def postable_rows(
     label: str,
     today: dt.date,
     max_run_age_days: int,
+    run_date: str | None,
 ) -> List[Dict[str, Any]]:
     """
     Drop what shouldn't reach the portal: forecasts for days already past, and everything
     from a model run older than max_run_age_days (the portal's MET Norway fallback covers
     those days instead).
     """
-    run_date = run_date_of(rows)
     if run_date and dt.date.fromisoformat(run_date) < today - dt.timedelta(days=max_run_age_days):
         log(f"{label} file is from the {run_date} run, more than {max_run_age_days} days old: not posting it")
         return []
@@ -301,12 +341,18 @@ def _clean_dict_row(row: dict) -> dict:
     return {k.strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items()}
 
 
+def _differs(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Whether two rows for the same town and time disagree (an identical repeat is harmless)."""
+    return a.get("conflicting", False) or any(a[k] != b[k] for k in b if k != "conflicting")
+
+
 def load_hourly(path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     dedup: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     stats = {
         "raw_rows": 0,
         "deduplicated_keys": 0,
         "duplicate_rows_overwritten": 0,
+        "duplicate_rows_conflicting": 0,
         "rows_with_missing_numbers": 0,
         "rows_without_any_numeric_values": 0,
         "rows_skipped_missing_identity": 0,
@@ -349,6 +395,9 @@ def load_hourly(path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
             key = (place, date, time_str)
             if key in dedup:
                 stats["duplicate_rows_overwritten"] += 1
+                if _differs(dedup[key], parsed):
+                    stats["duplicate_rows_conflicting"] += 1
+                    parsed["conflicting"] = True
             dedup[key] = parsed
 
     stats["deduplicated_keys"] = len(dedup)
@@ -361,6 +410,7 @@ def load_daily(path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
         "raw_rows": 0,
         "deduplicated_keys": 0,
         "duplicate_rows_overwritten": 0,
+        "duplicate_rows_conflicting": 0,
         "rows_with_missing_numbers": 0,
         "rows_without_any_numeric_values": 0,
         "rows_skipped_missing_identity": 0,
@@ -403,6 +453,9 @@ def load_daily(path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
             key = (place, date)
             if key in dedup:
                 stats["duplicate_rows_overwritten"] += 1
+                if _differs(dedup[key], parsed):
+                    stats["duplicate_rows_conflicting"] += 1
+                    parsed["conflicting"] = True
             dedup[key] = parsed
 
     stats["deduplicated_keys"] = len(dedup)
@@ -673,23 +726,42 @@ def _sync(args: argparse.Namespace, status: SyncStatus, tz: ZoneInfo) -> int:
 
     # Read (and so validate) the files on every run, changed or not, so a damaged file is
     # reported and the status file always shows which model run is on the LMS server.
+    # A file that fails file_problem() is not posted, so the forecast already on the portal
+    # stays (and the portal's fallback fills any gap). The other file is still posted and the
+    # run counts as completed; the reason is logged and kept in files.<kind>.rejected for as
+    # long as the bad file is on the LMS server, where the portal's dashboard panel shows it.
     files_info: Dict[str, Any] = {"checked_at": status.now()}
+    hourly_run_date = daily_run_date = None
     if hourly_enabled:
         hourly_rows, hourly_stats = load_rows(load_hourly, hourly_local, "Hourly")
         hourly_rows, hourly_filter_stats = filter_rows_by_allowed_cities(hourly_rows, allowed_cities)
-        files_info["hourly"] = {"run_date": run_date_of(hourly_rows), "rows": len(hourly_rows),
-                                "dates": sorted({r["date"] for r in hourly_rows})}
+        seen = first_seen_date(status, "hourly", fingerprint["hourly_hash"], today)
+        hourly_run_date = run_date_of(hourly_rows, seen)
+        problem = file_problem(hourly_rows, hourly=True)
+        files_info["hourly"] = {"run_date": hourly_run_date, "rows": len(hourly_rows),
+                                "dates": sorted({r["date"] for r in hourly_rows}),
+                                "hash": fingerprint["hourly_hash"], "first_seen": seen,
+                                "rejected": problem}
+        if problem:
+            log(f"ERROR: Hourly file {hourly_local.name} not posted: {problem}")
+            hourly_rows = []
     if daily_enabled:
         daily_rows, daily_stats = load_rows(load_daily, daily_local, "Daily")
         daily_rows, daily_filter_stats = filter_rows_by_allowed_cities(daily_rows, allowed_cities)
-        files_info["daily"] = {"run_date": run_date_of(daily_rows), "rows": len(daily_rows),
-                               "dates": sorted({r["date"] for r in daily_rows})}
+        seen = first_seen_date(status, "daily", fingerprint["daily_hash"], today)
+        daily_run_date = run_date_of(daily_rows, seen)
+        problem = file_problem(daily_rows, hourly=False)
+        files_info["daily"] = {"run_date": daily_run_date, "rows": len(daily_rows),
+                               "dates": sorted({r["date"] for r in daily_rows}),
+                               "hash": fingerprint["daily_hash"], "first_seen": seen,
+                               "rejected": problem}
+        if problem:
+            log(f"ERROR: Daily file {daily_local.name} not posted: {problem}")
+            daily_rows = []
     status.data["files"] = files_info
 
-    hourly_run_date = run_date_of(hourly_rows)
-    daily_run_date = run_date_of(daily_rows)
-    hourly_rows = postable_rows(hourly_rows, "Hourly", today, args.max_run_age_days)
-    daily_rows = postable_rows(daily_rows, "Daily", today, args.max_run_age_days)
+    hourly_rows = postable_rows(hourly_rows, "Hourly", today, args.max_run_age_days, hourly_run_date)
+    daily_rows = postable_rows(daily_rows, "Daily", today, args.max_run_age_days, daily_run_date)
 
     state_path = Path(args.state_file).resolve()
     state = read_state(state_path)
