@@ -11,6 +11,11 @@ Utility to sync cleaned LMS forecast files into ClimWeb Forecast Manager.
 - Optional city filtering so only selected locations are published
 - Safe handling of missing numeric placeholders such as `**`
 - Skip-daily-overlap mode to avoid daily/hourly collisions in Forecast Manager
+- Checks each file before posting: damaged files (e.g. NUL bytes from a half-written copy),
+  empty files and bad dates are reported as errors and nothing is posted
+- Never posts days already past, nor anything from a model run older than
+  `--max-run-age-days` (default 2)
+- Writes a status file for the CSIS portal's MET Norway fallback and its dashboard panel
 
 ## LMS source files
 
@@ -44,6 +49,33 @@ The packaged mapping converts LMS input names to ClimWeb names like this:
 - `Moshoeshoe` -> `Moshoeshoe I`
 - `oxbowd` -> `Oxbow`
 - `Semonkong` -> `Semonkong`
+
+## Status file and stale runs
+
+With `--status-file` (or `LMS_STATUS_FILE` in the env file) every run writes a JSON file:
+
+| Key | Meaning |
+|---|---|
+| `last_attempt`, `last_success`, `last_posted` | When the sync last ran, last ran without errors, last posted something |
+| `last_error` | `{at, message}` of the last failed run (`null` after a successful one) |
+| `in_progress_since` | Set while a run is going |
+| `files` | Run date (earliest forecast date), row count and dates of the files on the LMS server, and when they were checked |
+| `daily_runs`, `hourly_runs` | For each forecast date, the LMS model run that last posted it and when (kept 14 days) |
+
+The CSIS portal (`share.csis.gov.ls`) uses `daily_runs`/`hourly_runs` to tell a current LMS
+forecast from an old one: it keeps LMS forecasts whose run is at most 2 days old and fills
+everything else with MET Norway forecasts. On deployment it points at the folder the portal's
+container mounts:
+
+```
+LMS_STATUS_FILE=/home/csis/climweb/climweb/tmp/csis-forecast/lms_status.json
+```
+
+The file is only written by real runs (not `--dry-run`). When the files haven't changed, the
+run records are filled in from the state file, so records survive a lost status file.
+Writing it never makes the sync fail. Other settings read from the environment:
+`LMS_MAX_RUN_AGE_DAYS` (default 2) and `LMS_TIMEZONE` (default `Africa/Maseru`, which decides
+"today").
 
 ## Requirements
 

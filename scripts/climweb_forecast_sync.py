@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime as dt
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -61,6 +64,103 @@ def read_state(path: Path) -> dict:
 def write_state(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+class SyncStatus:
+    """
+    Machine-readable record of what this sync did, for the portal's forecast fallback and its
+    admin dashboard panel (--status-file / LMS_STATUS_FILE).
+
+    daily_runs / hourly_runs map each forecast date to the LMS model run that last posted it,
+    which is how the fallback tells a fresh LMS forecast from a stale one. A missing or
+    unreadable file just starts empty; writing it never makes the sync itself fail.
+    """
+
+    KEEP_DAYS = 14
+
+    def __init__(self, path: str | None, tz: ZoneInfo):
+        self.path = Path(path) if path else None
+        self.tz = tz
+        self.data: Dict[str, Any] = {}
+        if self.path and self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:
+                self.data = {}
+        self.data.setdefault("daily_runs", {})
+        self.data.setdefault("hourly_runs", {})
+
+    def now(self) -> str:
+        return dt.datetime.now(self.tz).isoformat(timespec="seconds")
+
+    def record(self, kind: str, forecast_date: str, run_date: str, posted_at: str, overwrite: bool = True) -> None:
+        runs = self.data[f"{kind}_runs"]
+        if overwrite or forecast_date not in runs:
+            runs[forecast_date] = {"run_date": run_date, "posted_at": posted_at}
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        oldest = (dt.datetime.now(self.tz).date() - dt.timedelta(days=self.KEEP_DAYS)).isoformat()
+        for kind in ("daily_runs", "hourly_runs"):
+            self.data[kind] = {d: r for d, r in sorted(self.data[kind].items()) if d >= oldest}
+        self.data["version"] = 1
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as exc:
+            log(f"WARNING: could not write status file {self.path}: {exc}")
+
+
+def run_date_of(rows: List[Dict[str, Any]]) -> str | None:
+    """The model run a forecast file comes from: its earliest forecast date."""
+    dates = [r["date"] for r in rows if r.get("date")]
+    return min(dates) if dates else None
+
+
+def _is_iso_date(value: str) -> bool:
+    try:
+        dt.date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def load_rows(loader, path: Path, label: str) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Read one LMS file, turning a damaged or empty file into a clear error."""
+    try:
+        rows, stats = loader(path)
+    except (csv.Error, UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"{label} file {path.name} is unreadable ({exc})") from exc
+    if not rows:
+        raise RuntimeError(f"{label} file {path.name} has no usable rows")
+    bad_dates = sorted({r["date"] for r in rows if not _is_iso_date(r["date"])})
+    if bad_dates:
+        raise RuntimeError(f"{label} file {path.name} has invalid dates: {', '.join(bad_dates[:5])}")
+    return rows, stats
+
+
+def postable_rows(
+    rows: List[Dict[str, Any]],
+    label: str,
+    today: dt.date,
+    max_run_age_days: int,
+) -> List[Dict[str, Any]]:
+    """
+    Drop what shouldn't reach the portal: forecasts for days already past, and everything
+    from a model run older than max_run_age_days (the portal's MET Norway fallback covers
+    those days instead).
+    """
+    run_date = run_date_of(rows)
+    if run_date and dt.date.fromisoformat(run_date) < today - dt.timedelta(days=max_run_age_days):
+        log(f"{label} file is from the {run_date} run, more than {max_run_age_days} days old: not posting it")
+        return []
+    past = sorted({r["date"] for r in rows if r["date"] < today.isoformat()})
+    if past:
+        log(f"{label}: not posting past dates {', '.join(past)}")
+    return [r for r in rows if r["date"] >= today.isoformat()]
 
 
 def build_url(base_url: str, path: str) -> str:
@@ -506,6 +606,27 @@ def compute_daily_skip_dates(
 
 
 def sync_once(args: argparse.Namespace) -> int:
+    tz = ZoneInfo(args.timezone)
+    status = SyncStatus(None if args.dry_run else args.status_file, tz)
+    status.data["last_attempt"] = status.now()
+    status.data["in_progress_since"] = status.now()
+    status.save()
+    try:
+        result = _sync(args, status, tz)
+    except Exception as exc:
+        status.data["last_error"] = {"at": status.now(), "message": str(exc)[:500]}
+        raise
+    else:
+        status.data["last_success"] = status.now()
+        status.data["last_error"] = None
+        return result
+    finally:
+        status.data.pop("in_progress_since", None)
+        status.save()
+
+
+def _sync(args: argparse.Namespace, status: SyncStatus, tz: ZoneInfo) -> int:
+    today = dt.datetime.now(tz).date()
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     hourly_local = workdir / "HrlyFcWx.csv"
@@ -540,12 +661,6 @@ def sync_once(args: argparse.Namespace) -> int:
         "allowed_cities_file": str(args.allowed_cities_file or ""),
     }
 
-    state_path = Path(args.state_file).resolve()
-    state = read_state(state_path)
-    if state.get("fingerprint") == fingerprint:
-        log("No file changes detected. Nothing to sync.")
-        return 0
-
     city_map = load_city_mapping(args.city_mapping_csv)
     allowed_cities = load_allowed_cities(args)
 
@@ -556,12 +671,40 @@ def sync_once(args: argparse.Namespace) -> int:
     hourly_filter_stats: Dict[str, Any] = {}
     daily_filter_stats: Dict[str, Any] = {}
 
+    # Read (and so validate) the files on every run, changed or not, so a damaged file is
+    # reported and the status file always shows which model run is on the LMS server.
+    files_info: Dict[str, Any] = {"checked_at": status.now()}
     if hourly_enabled:
-        hourly_rows, hourly_stats = load_hourly(hourly_local)
+        hourly_rows, hourly_stats = load_rows(load_hourly, hourly_local, "Hourly")
         hourly_rows, hourly_filter_stats = filter_rows_by_allowed_cities(hourly_rows, allowed_cities)
+        files_info["hourly"] = {"run_date": run_date_of(hourly_rows), "rows": len(hourly_rows),
+                                "dates": sorted({r["date"] for r in hourly_rows})}
     if daily_enabled:
-        daily_rows, daily_stats = load_daily(daily_local)
+        daily_rows, daily_stats = load_rows(load_daily, daily_local, "Daily")
         daily_rows, daily_filter_stats = filter_rows_by_allowed_cities(daily_rows, allowed_cities)
+        files_info["daily"] = {"run_date": run_date_of(daily_rows), "rows": len(daily_rows),
+                               "dates": sorted({r["date"] for r in daily_rows})}
+    status.data["files"] = files_info
+
+    hourly_run_date = run_date_of(hourly_rows)
+    daily_run_date = run_date_of(daily_rows)
+    hourly_rows = postable_rows(hourly_rows, "Hourly", today, args.max_run_age_days)
+    daily_rows = postable_rows(daily_rows, "Daily", today, args.max_run_age_days)
+
+    state_path = Path(args.state_file).resolve()
+    state = read_state(state_path)
+    if state.get("fingerprint") == fingerprint:
+        log("No file changes detected. Nothing to sync.")
+        # These files were posted in full by an earlier run (the state is only saved after
+        # every payload succeeded), so fill in any run records missing from the status file.
+        posted_at = state.get("last_sync_epoch")
+        posted_at = dt.datetime.fromtimestamp(posted_at, tz).isoformat(timespec="seconds") if posted_at else None
+        skip = set(compute_daily_skip_dates(args.mode, args.daily_overlap_policy, hourly_rows))
+        for d in sorted({r["date"] for r in hourly_rows}):
+            status.record("hourly", d, hourly_run_date, posted_at, overwrite=False)
+        for d in sorted({r["date"] for r in daily_rows} - skip):
+            status.record("daily", d, daily_run_date, posted_at, overwrite=False)
+        return 0
 
     hourly_payloads: List[Dict[str, Any]] = []
     daily_payloads: List[Dict[str, Any]] = []
@@ -635,18 +778,26 @@ def sync_once(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         log("Dry run enabled. Payloads were built but not posted.")
+    elif not (daily_payloads or hourly_payloads):
+        log("Nothing to post.")
     else:
         verify = not args.insecure
         token = args.token or fetch_token(args.base_url, args.username, args.password, verify)
         # Post every payload even if some are rejected, so one bad period (e.g. an
         # unknown weather condition) doesn't block the rest of the forecast.
         failed: List[str] = []
-        for payload in [*daily_payloads, *hourly_payloads]:
-            try:
-                post_payload(args.base_url, token, payload, verify)
-            except (RuntimeError, requests.RequestException) as exc:
-                log(f"ERROR: {exc}")
-                failed.append(f"{payload['forecast_date']} {payload['effective_time']}")
+        batches = [("daily", daily_run_date, daily_payloads), ("hourly", hourly_run_date, hourly_payloads)]
+        for kind, run_date, payloads in batches:
+            for payload in payloads:
+                try:
+                    post_payload(args.base_url, token, payload, verify)
+                except (RuntimeError, requests.RequestException) as exc:
+                    log(f"ERROR: {exc}")
+                    failed.append(f"{payload['forecast_date']} {payload['effective_time']}")
+                    continue
+                posted_at = status.now()
+                status.record(kind, payload["forecast_date"], run_date, posted_at)
+                status.data["last_posted"] = posted_at
 
         if failed:
             # Leave the state untouched so the next run retries the same files.
@@ -687,6 +838,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--insecure", action="store_true")
+
+    # These default from the environment so the systemd EnvironmentFile can set them.
+    p.add_argument("--status-file", default=os.environ.get("LMS_STATUS_FILE") or None,
+                   help="JSON file recording each run and which model run posted each date, read by the "
+                        "portal's forecast fallback (env LMS_STATUS_FILE)")
+    p.add_argument("--max-run-age-days", type=int, default=int(os.environ.get("LMS_MAX_RUN_AGE_DAYS") or 2),
+                   help="Don't post files from a model run older than this many days (env LMS_MAX_RUN_AGE_DAYS)")
+    p.add_argument("--timezone", default=os.environ.get("LMS_TIMEZONE") or "Africa/Maseru",
+                   help="Time zone that decides 'today' (env LMS_TIMEZONE)")
 
     p.add_argument("--remote-host", help="Remote LMS host for scp pull")
     p.add_argument("--remote-user", default="lmsnwp")
